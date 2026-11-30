@@ -357,24 +357,36 @@ fn close_reason(payload: &[u8]) -> CoreAttachEnd {
 // herdr-core can also take its socket from its own config file; HC_SOCKET
 // covers that case here.
 pub(crate) fn socket_path() -> io::Result<PathBuf> {
-    if let Some(socket) = non_empty_env("HC_SOCKET") {
+    let run_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    resolve_socket_path(non_empty_env, run_user.is_dir().then_some(run_user))
+}
+
+/// Where herdr-core listens: `HC_SOCKET`, else the runtime dir (`$XDG_RUNTIME_DIR` or `/run/user/<uid>`)
+/// as `herdr-core/<session>.sock`, else the state dir core uses without one (macOS):
+/// `$XDG_STATE_HOME/herdr-core/<session>/<session>.sock`, `$XDG_STATE_HOME` defaulting to `~/.local/state`.
+fn resolve_socket_path(
+    env: impl Fn(&str) -> Option<String>,
+    run_user_dir: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    if let Some(socket) = env("HC_SOCKET") {
         return Ok(PathBuf::from(socket));
     }
-    let session = non_empty_env("HC_SESSION").unwrap_or_else(|| "default".to_owned());
-    let runtime_dir = non_empty_env("XDG_RUNTIME_DIR")
+    let session = env("HC_SESSION").unwrap_or_else(|| "default".to_owned());
+    if let Some(dir) = env("XDG_RUNTIME_DIR").map(PathBuf::from).or(run_user_dir) {
+        return Ok(dir.join("herdr-core").join(format!("{session}.sock")));
+    }
+    let state_dir = env("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            let dir = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
-            dir.is_dir().then_some(dir)
-        })
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "no runtime directory for the herdr-core socket; set HC_SOCKET",
+                "no runtime or state directory for the herdr-core socket; set HC_SOCKET",
             )
         })?;
-    Ok(runtime_dir
+    Ok(state_dir
         .join("herdr-core")
+        .join(&session)
         .join(format!("{session}.sock")))
 }
 
@@ -535,5 +547,55 @@ mod tests {
         header.extend_from_slice(&(MAX_PAYLOAD as u32 + 1).to_le_bytes());
         let err = read_frame(&mut header.as_slice()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn socket_path_prefers_hc_socket() {
+        let env = env_of(&[
+            ("HC_SOCKET", "/tmp/core.sock"),
+            ("XDG_RUNTIME_DIR", "/run/x"),
+        ]);
+        assert_eq!(
+            resolve_socket_path(env, None).unwrap(),
+            PathBuf::from("/tmp/core.sock")
+        );
+    }
+
+    #[test]
+    fn socket_path_uses_the_runtime_dir_when_there_is_one() {
+        let env = env_of(&[("HC_SESSION", "work"), ("HOME", "/home/u")]);
+        assert_eq!(
+            resolve_socket_path(env, Some(PathBuf::from("/run/user/501"))).unwrap(),
+            PathBuf::from("/run/user/501/herdr-core/work.sock")
+        );
+    }
+
+    // macOS: no XDG_RUNTIME_DIR and no /run/user; core listens in its state dir.
+    #[test]
+    fn socket_path_falls_back_to_the_state_dir_without_a_runtime_dir() {
+        let env = env_of(&[("HOME", "/Users/u")]);
+        assert_eq!(
+            resolve_socket_path(env, None).unwrap(),
+            PathBuf::from("/Users/u/.local/state/herdr-core/default/default.sock")
+        );
+        let env = env_of(&[("HC_SESSION", "work"), ("XDG_STATE_HOME", "/var/tmp/s")]);
+        assert_eq!(
+            resolve_socket_path(env, None).unwrap(),
+            PathBuf::from("/var/tmp/s/herdr-core/work/work.sock")
+        );
+    }
+
+    #[test]
+    fn socket_path_without_any_directory_is_an_error() {
+        let err = resolve_socket_path(env_of(&[]), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }
